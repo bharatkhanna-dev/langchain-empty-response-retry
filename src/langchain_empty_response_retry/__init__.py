@@ -14,4 +14,4 @@ __all__ = [
     "is_empty_ai_message",
 ]
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"

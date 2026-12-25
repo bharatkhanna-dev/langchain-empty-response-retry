@@ -19,6 +19,33 @@ DEFAULT_NUDGE = (
 )
 
 
+RETRY_REMINDER_KEY = "retry_reminder"
+"""``additional_kwargs`` flag set on nudge messages so other middleware can ignore them."""
+
+_LENGTH_REASONS = frozenset({"length", "max_tokens", "model_length"})
+_REFUSAL_REASONS = frozenset({"refusal", "content_filter"})
+
+
+def _stop_reason(msg: AIMessage) -> str | None:
+    meta = msg.response_metadata or {}
+    reason = meta.get("finish_reason") or meta.get("stop_reason")
+    return str(reason).lower() if reason else None
+
+
+def is_refusal(msg: AIMessage) -> bool:
+    """Return True if the provider flagged ``msg`` as a refusal or content-filter stop."""
+    if msg.additional_kwargs.get("refusal") or _stop_reason(msg) in _REFUSAL_REASONS:
+        return True
+    return isinstance(msg.content, list) and any(
+        isinstance(b, dict) and b.get("type") == "refusal" for b in msg.content
+    )
+
+
+def is_length_truncated(msg: AIMessage) -> bool:
+    """Return True if generation stopped because the output token limit was reached."""
+    return _stop_reason(msg) in _LENGTH_REASONS
+
+
 class EmptyModelResponseError(RuntimeError):
     """Raised when retries are exhausted and ``on_exhausted="error"``."""
 
@@ -45,6 +72,7 @@ class EmptyResponseRetryMiddleware(AgentMiddleware):
         nudge_role: Literal["human", "system"] = "human",
         on_exhausted: str = "return",
         is_empty: Callable[[AIMessage], bool] | None = None,
+        retry_on_length: bool = False,
     ) -> None:
         """Initialize the middleware.
 
@@ -56,6 +84,10 @@ class EmptyResponseRetryMiddleware(AgentMiddleware):
                 ``"error"`` raises ``EmptyModelResponseError``, any other string
                 is returned as the reply.
             is_empty: Optional predicate overriding the default emptiness check.
+            retry_on_length: Retry empty responses that stopped at the output token
+                limit. Off by default because the retry usually truncates again.
+
+        Provider-flagged refusals are never retried.
         """
         if max_retries < 0:
             raise ValueError("max_retries must be >= 0")
@@ -67,12 +99,19 @@ class EmptyResponseRetryMiddleware(AgentMiddleware):
         self.nudge_role = nudge_role
         self.on_exhausted = on_exhausted
         self.is_empty = is_empty or is_empty_ai_message
+        self.retry_on_length = retry_on_length
 
     def _is_empty_response(self, response: Any) -> bool:
         if structured_response(response) is not None:
             return False
         last = last_ai(response)
-        return last is None or self.is_empty(last)
+        if last is None:
+            return True
+        if is_refusal(last):
+            return False
+        if not self.retry_on_length and is_length_truncated(last):
+            return False
+        return self.is_empty(last)
 
     def _retry_request(self, request: ModelRequest) -> ModelRequest:
         nudge = (
@@ -80,6 +119,7 @@ class EmptyResponseRetryMiddleware(AgentMiddleware):
             if self.nudge_role == "system"
             else HumanMessage(content=self.nudge)
         )
+        nudge.additional_kwargs[RETRY_REMINDER_KEY] = True
         return request.override(messages=[*request.messages, nudge])
 
     def _exhausted(self, response: Any) -> Any:

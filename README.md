@@ -65,7 +65,8 @@ EmptyResponseRetryMiddleware(on_exhausted="Sorry, I couldn't generate a reply. P
 On every model call the middleware:
 
 1. Calls the handler. A response is **not** empty if it has text, any `tool_calls` or `invalid_tool_calls`, or a `structured_response`. Reasoning-only responses count as empty.
-2. If empty, retries with `original messages + [nudge]`. The blank attempt is not included (some providers reject empty assistant turns) and nudges do not accumulate across attempts.
+   Provider-flagged **refusals** (`refusal` field or block, `finish_reason` of `refusal`/`content_filter`) and responses that stopped at the **output token limit** (`finish_reason`/`stop_reason` of `length`/`max_tokens`) are never treated as empty by default, since retrying rarely helps. Set `retry_on_length=True` to retry token-limit stops.
+2. If empty, retries with `original messages + [nudge]`. The blank attempt is not included (some providers reject empty assistant turns) and nudges do not accumulate across attempts. The nudge carries `additional_kwargs["retry_reminder"] = True` so other middleware can tell it is not a real user message.
 3. When retries are exhausted, `on_exhausted` decides the outcome.
 
 The predicate is exported for reuse:
@@ -86,13 +87,14 @@ is_empty_ai_message(AIMessage(content="  "))  # True
 | `nudge_role` | `"human"` | `"human"` or `"system"`. Mid-conversation system messages are rejected by some providers. |
 | `on_exhausted` | `"return"` | `"return"` returns the last response unchanged, `"error"` raises `EmptyModelResponseError`, any other string is returned to the user as the reply. |
 | `is_empty` | `None` | Custom predicate `(AIMessage) -> bool` replacing the default check. |
+| `retry_on_length` | `False` | Also retry empty responses that stopped at the output token limit. |
 
 ## Ordering
 
 Middleware order is outermost first. Recommended placement:
 
 - Place **inside** any middleware that trims or rewrites message history, so the nudge is not trimmed away.
-- Put a `ModelCallLimitMiddleware` outermost as a hard ceiling; retries across several guards multiply model calls.
+- `ModelCallLimitMiddleware` is **not** a hard ceiling for retries: it counts agent-loop iterations (`before_model`), not calls made inside `wrap_model_call`. Each loop iteration can make up to `max_retries + 1` model calls, and retries across several guards multiply (e.g. 3 x 3 = 9 with defaults). Lower `max_retries` to bound cost.
 
 ## Limitations
 

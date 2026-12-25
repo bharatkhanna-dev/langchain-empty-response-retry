@@ -156,3 +156,35 @@ async def _run(mw, *replies):
     handler, calls = scripted_async_handler(*replies)
     await mw.awrap_model_call(make_request([HumanMessage("hi")]), handler)
     return handler, calls
+
+
+@pytest.mark.parametrize(
+    "msg",
+    [
+        AIMessage(content="", additional_kwargs={"refusal": "no"}),
+        AIMessage(content="", response_metadata={"finish_reason": "content_filter"}),
+        AIMessage(content=[{"type": "refusal", "refusal": "no"}]),
+    ],
+)
+def test_refusal_is_not_retried(msg):
+    handler, calls = scripted_handler(msg, msg, msg)
+    EmptyResponseRetryMiddleware().wrap_model_call(make_request([HumanMessage("hi")]), handler)
+    assert len(calls) == 1
+
+
+def test_length_truncation_not_retried_by_default():
+    msg = AIMessage(content="", response_metadata={"finish_reason": "length"})
+    handler, calls = scripted_handler(msg, msg, msg)
+    EmptyResponseRetryMiddleware().wrap_model_call(make_request([HumanMessage("hi")]), handler)
+    assert len(calls) == 1
+    handler, calls = scripted_handler(msg, msg, msg)
+    EmptyResponseRetryMiddleware(retry_on_length=True).wrap_model_call(
+        make_request([HumanMessage("hi")]), handler
+    )
+    assert len(calls) == 3
+
+
+def test_nudge_is_marked():
+    handler, calls = scripted_handler(BLANK, OK)
+    EmptyResponseRetryMiddleware().wrap_model_call(make_request([HumanMessage("hi")]), handler)
+    assert calls[1].messages[-1].additional_kwargs["retry_reminder"] is True
